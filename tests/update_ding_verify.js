@@ -12,6 +12,8 @@ const base = 'http://127.0.0.1:5192';
 const dataFile = join(root, 'data/exam_state.json');
 const hash = async () => createHash('sha256').update(await readFile(dataFile)).digest('hex');
 const before = await hash();
+const sampleHash = createHash('sha256').update(await readFile(join(root, 'static/sounds/TD_Default.wav'))).digest('hex');
+assert.equal(sampleHash, 'f722b2cbe432c246fedc972877a96bb89042e0a5e34d6ea96536c54ba76c5a4c');
 const isolated = await mkdtemp(join(dirname(root), 'exam-ding-isolated-'));
 let server;
 let browser;
@@ -42,6 +44,9 @@ try {
         await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(ready, `Server did not start: ${serverLog}`);
+    const sampleResponse = await fetch(`${base}/sounds/TD_Default.wav`);
+    assert.equal(sampleResponse.status, 200, 'same-origin sample is served');
+    assert.equal(createHash('sha256').update(Buffer.from(await sampleResponse.arrayBuffer())).digest('hex'), sampleHash);
     await update({ examStartTime: Date.now() - 60_000, examEndTime: Date.now() + 3_600_000,
         generalInstructions: 'Initial', clarifications: 'Initial clarification', audioUrl: '' });
 
@@ -66,32 +71,28 @@ try {
             window.dingCalls.push({ action: 'resume' });
             return nativeResume.call(this);
         };
-        const nativeOscillator = AudioContext.prototype.createOscillator;
-        AudioContext.prototype.createOscillator = function () {
-            const id = window.dingCalls.filter(call => call.action === 'oscillator').length;
-            window.dingCalls.push({ action: 'oscillator', id });
-            const oscillator = nativeOscillator.call(this);
-            const nativeStart = oscillator.start;
-            oscillator.start = function (time) {
-                window.dingCalls.push({ action: 'start', id, time });
+        const nativeDecode = OfflineAudioContext.prototype.decodeAudioData;
+        OfflineAudioContext.prototype.decodeAudioData = async function (bytes) {
+            const sample = await nativeDecode.call(this, bytes);
+            window.dingCalls.push({ action: 'decode', duration: sample.duration, channels: sample.numberOfChannels, sampleRate: sample.sampleRate });
+            return sample;
+        };
+        const nativeSource = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            const id = window.dingCalls.filter(call => call.action === 'source').length;
+            window.dingCalls.push({ action: 'source', id });
+            const source = nativeSource.call(this);
+            const nativeStart = source.start;
+            source.start = function (time) {
+                window.dingCalls.push({ action: 'start', id, time, duration: this.buffer?.duration, channels: this.buffer?.numberOfChannels, sampleRate: this.buffer?.sampleRate });
                 return nativeStart.call(this, time);
             };
-            const nativeStop = oscillator.stop;
-            oscillator.stop = function (time) {
+            const nativeStop = source.stop;
+            source.stop = function (time) {
                 window.dingCalls.push({ action: 'stop', id, time, audioNow: this.context.currentTime, wallNow: performance.now() });
                 return nativeStop.call(this, time);
             };
-            return oscillator;
-        };
-        const nativeGain = AudioContext.prototype.createGain;
-        AudioContext.prototype.createGain = function () {
-            const gain = nativeGain.call(this);
-            const nativeRamp = gain.gain.exponentialRampToValueAtTime;
-            gain.gain.exponentialRampToValueAtTime = function (value, time) {
-                window.dingCalls.push({ action: 'gain', value, time });
-                return nativeRamp.call(this, value, time);
-            };
-            return gain;
+            return source;
         };
     });
     const calls = () => page.evaluate(() => window.dingCalls);
@@ -105,6 +106,12 @@ try {
     const button = page.getByRole('button', { name: 'Enable exam and update dings' });
     await page.goto(base);
     await page.getByText('Initial clarification').waitFor();
+    await page.waitForFunction(() => window.dingCalls.some(call => call.action === 'decode'));
+    const decoded = (await calls()).filter(call => call.action === 'decode');
+    assert.equal(decoded.length, 1, 'one shared decoded asset');
+    assert.ok(Math.abs(decoded[0].duration - 1.3667) < 0.01, 'full TD_Default sample decoded');
+    assert.equal(decoded[0].channels, 2);
+    assert.equal(decoded[0].sampleRate, 44100);
     assert.ok(await page.locator('.ding-toggle').isVisible(), 'control visible without a music URL');
     assert.equal(await starts(), 0, 'initial SSE snapshot is silent');
     assert.equal(await button.getAttribute('aria-pressed'), 'false');
@@ -124,9 +131,7 @@ try {
     await expectStarts(1, 'one snapshot changing three fields makes one ding');
     const sounds = await calls();
     const start = sounds.find(call => call.action === 'start');
-    const stop = sounds.find(call => call.action === 'stop');
-    assert.ok(start && stop && stop.time - start.time > 0.2 && stop.time - start.time < 0.3, 'short scheduled oscillator');
-    assert.ok(sounds.some(call => call.action === 'gain' && call.value === 0.025), 'soft peak gain');
+    assert.ok(start && Math.abs(start.duration - decoded[0].duration) < 0.001 && start.channels === 2, 'one full decoded sample per update');
     await send({ examStartTime: Date.now() - 60_000 });
     await page.locator('.exam-view').waitFor();
     await page.getByText('Changed clarification').waitFor();
@@ -165,12 +170,93 @@ try {
     assert.deepEqual(errors, [], 'blocked audio does not break SSE');
     await blocked.close();
 
+    const missing = await browser.newPage();
+    missing.on('pageerror', error => errors.push(String(error)));
+    await missing.route('**/sounds/TD_Default.wav', route => route.abort());
+    await missing.addInitScript(() => {
+        window.sampleStarts = 0;
+        window.sampleDecoded = false;
+        const decode = OfflineAudioContext.prototype.decodeAudioData;
+        OfflineAudioContext.prototype.decodeAudioData = async function (bytes) {
+            const sample = await decode.call(this, bytes);
+            window.sampleDecoded = true;
+            return sample;
+        };
+        const native = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () { window.sampleStarts++; return native.call(this); };
+    });
+    await missing.goto(base);
+    await missing.getByText('Blocked change').waitFor();
+    await missing.getByRole('button', { name: 'Enable exam and update dings' }).click();
+    await update({ generalInstructions: 'Missing asset update' });
+    await missing.getByText('Missing asset update').waitFor();
+    await page.getByText('Missing asset update').waitFor();
+    received += 2; // Account for the two direct updates outside send().
+    assert.equal(await missing.evaluate(() => window.sampleStarts), 0, 'missing asset skips sound without delaying the update');
+    assert.deepEqual(errors, [], 'missing asset does not interrupt viewer');
+    await missing.waitForFunction(() => performance.getEntriesByType('resource').filter(entry => entry.name.endsWith('/sounds/TD_Default.wav')).length >= 2);
+    await missing.unroute('**/sounds/TD_Default.wav');
+    await update({ generalInstructions: 'Cue retried update' });
+    await missing.getByText('Cue retried update').waitFor();
+    await missing.waitForFunction(() => window.sampleDecoded);
+    assert.equal(await missing.evaluate(() => window.sampleStarts), 0, 'cue that retried sample does not play late');
+    await update({ generalInstructions: 'Cue recovered update' });
+    await missing.getByText('Cue recovered update').waitFor();
+    await missing.waitForFunction(() => window.sampleStarts === 1);
+    await page.getByText('Cue recovered update').waitFor();
+    received += 2;
+    await missing.close();
+
+    const recovered = await browser.newPage();
+    recovered.on('pageerror', error => errors.push(String(error)));
+    let sampleRequests = 0;
+    await recovered.route('**/sounds/TD_Default.wav', route => {
+        sampleRequests++;
+        return sampleRequests === 1 ? route.abort() : route.continue();
+    });
+    await recovered.addInitScript(() => {
+        window.recoveredStarts = [];
+        window.sampleDecoded = false;
+        const nativeDecode = OfflineAudioContext.prototype.decodeAudioData;
+        OfflineAudioContext.prototype.decodeAudioData = async function (bytes) {
+            const sample = await nativeDecode.call(this, bytes);
+            window.sampleDecoded = true;
+            return sample;
+        };
+        const nativeSource = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            const source = nativeSource.call(this);
+            const nativeStart = source.start;
+            source.start = function (when) {
+                window.recoveredStarts.push({ when, duration: this.buffer?.duration });
+                return nativeStart.call(this, when);
+            };
+            return source;
+        };
+    });
+    await recovered.goto(base);
+    await recovered.getByText('Cue recovered update').waitFor();
+    await recovered.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/sounds/TD_Default.wav')));
+    assert.equal(sampleRequests, 1, 'first preload failed');
+    await recovered.getByRole('button', { name: 'Enable exam and update dings' }).click();
+    await recovered.waitForFunction(() => window.sampleDecoded);
+    assert.equal(sampleRequests, 2, 'gesture retries failed preload once');
+    assert.deepEqual(await recovered.evaluate(() => window.recoveredStarts), [], 'readiness does not replay previous updates');
+    await update({ generalInstructions: 'Recovered update' });
+    await recovered.getByText('Recovered update').waitFor();
+    await recovered.waitForFunction(() => window.recoveredStarts.length === 1);
+    assert.ok(Math.abs((await recovered.evaluate(() => window.recoveredStarts[0].duration)) - decoded[0].duration) < 0.001, 'fresh update plays full recovered sample');
+    await page.getByText('Recovered update').waitFor();
+    received++;
+    assert.deepEqual(errors, [], 'transient load failure does not interrupt viewer');
+    await recovered.close();
+
     await send({ examEndTime: Date.now() + 4_500 });
-    await expectStarts(5, 'changing end time schedules one update ding, not the expiry alarm');
+    await expectStarts(9, 'changing end time schedules one update ding, not the expiry alarm');
     const mutedExpiry = await page.evaluate(async () => {
         await new Promise(resolve => {
             const watch = () => {
-                if (window.dingCalls.filter(call => call.action === 'start').length === 8) resolve();
+                if (window.dingCalls.filter(call => call.action === 'start').length === 12) resolve();
                 else requestAnimationFrame(watch);
             };
             watch();
@@ -179,40 +265,41 @@ try {
         document.querySelector('.ding-toggle').click();
         return { before, after: window.dingCalls.slice() };
     });
-    const expiryStarts = mutedExpiry.before.filter(call => call.action === 'start').slice(5);
-    assert.equal(expiryStarts.length, 3, 'expiry schedules exactly three oscillators');
-    assert.ok(Math.abs(expiryStarts[1].time - expiryStarts[0].time - 0.35) < 0.02, 'first gap is 350ms');
-    assert.ok(Math.abs(expiryStarts[2].time - expiryStarts[1].time - 0.35) < 0.02, 'second gap is 350ms');
+    const expiryStarts = mutedExpiry.before.filter(call => call.action === 'start').slice(9);
+    assert.equal(expiryStarts.length, 3, 'expiry schedules exactly three samples');
+    assert.ok(expiryStarts.every(start => Math.abs(start.duration - decoded[0].duration) < 0.001));
+    assert.ok(Math.abs(expiryStarts[1].time - expiryStarts[0].time - decoded[0].duration - 0.08) < 0.02, 'first gap follows full sample');
+    assert.ok(Math.abs(expiryStarts[2].time - expiryStarts[1].time - decoded[0].duration - 0.08) < 0.02, 'second gap follows full sample');
     const cancellation = mutedExpiry.after.slice(mutedExpiry.before.length).filter(call => call.action === 'stop');
     const pending = expiryStarts.slice(1);
     assert.ok(pending.every(start => start.time > cancellation[0]?.audioNow + 0.1), 'mute occurs before the pending dings start');
-    assert.deepEqual(cancellation.map(call => call.id).sort(), expiryStarts.map(call => call.id).sort(), 'mute stops every active/scheduled expiry oscillator');
+    assert.deepEqual(cancellation.map(call => call.id).sort(), expiryStarts.map(call => call.id).sort(), 'mute stops every active/scheduled expiry source');
     assert.ok(cancellation.every(call => Math.abs(call.time - call.audioNow) < 0.05), 'pending stops are rescheduled immediately at mute');
     assert.ok(Math.max(...cancellation.map(call => call.wallNow)) - Math.min(...cancellation.map(call => call.wallNow)) < 50, 'all stops happen in the same mute action');
     assert.equal(await button.getAttribute('aria-pressed'), 'false');
     await page.waitForTimeout(1_200);
-    assert.equal(await starts(), 8, 'zero remains silent and mute does not schedule replacements');
+    assert.equal(await starts(), 12, 'zero remains silent and mute does not schedule replacements');
 
     await button.click();
-    await expectStarts(8, 'reenabling does not replay cancelled dings');
+    await expectStarts(12, 'reenabling does not replay cancelled dings');
 
     await send({ examEndTime: Date.now() + 3_500 });
-    await expectStarts(9, 'rearming produces only the usual single update ding');
-    await page.waitForFunction(() => window.dingCalls.filter(call => call.action === 'start').length === 12, null, { timeout: 6_000 });
-    assert.equal(await starts(), 12, 'second genuine expiry schedules three more dings');
+    await expectStarts(13, 'rearming produces only the usual single update ding');
+    await page.waitForFunction(() => window.dingCalls.filter(call => call.action === 'start').length === 16, null, { timeout: 6_000 });
+    assert.equal(await starts(), 16, 'second genuine expiry schedules three more dings');
 
     await page.getByRole('button', { name: 'Mute exam and update dings' }).click();
     await send({ examEndTime: Date.now() + 3_500 });
     await page.waitForFunction(() => document.querySelector('.header-time-remaining > span:last-child')?.textContent === '00:00:00', null, { timeout: 6_000 });
     await page.waitForTimeout(1_100);
-    assert.equal(await starts(), 12, 'muted update and expiry stay silent');
+    assert.equal(await starts(), 16, 'muted update and expiry stay silent');
 
     await update({ examEndTime: Date.now() - 5_000 });
     const alreadyExpired = await browser.newPage();
     await alreadyExpired.addInitScript(() => {
         window.expiryStarts = 0;
-        const original = AudioContext.prototype.createOscillator;
-        AudioContext.prototype.createOscillator = function () {
+        const original = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
             window.expiryStarts++;
             return original.call(this);
         };
@@ -228,8 +315,70 @@ try {
     await alreadyExpired.waitForTimeout(3_500);
     assert.equal(await alreadyExpired.evaluate(() => window.expiryStarts), 1, 'pre-exam end-time change dings once but expiry does not alarm');
     await alreadyExpired.close();
+
+    await update({ examStartTime: Date.now() - 60_000, examEndTime: null });
+    const lateSample = await browser.newPage();
+    lateSample.on('pageerror', error => errors.push(String(error)));
+    await lateSample.route('**/sounds/TD_Default.wav', route => route.abort());
+    await lateSample.addInitScript(() => {
+        window.lateStarts = 0;
+        window.sampleDecoded = false;
+        const decode = OfflineAudioContext.prototype.decodeAudioData;
+        OfflineAudioContext.prototype.decodeAudioData = async function (bytes) {
+            const sample = await decode.call(this, bytes);
+            window.sampleDecoded = true;
+            return sample;
+        };
+        const source = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            window.lateStarts++;
+            return source.call(this);
+        };
+    });
+    await lateSample.goto(base);
+    await lateSample.getByRole('button', { name: 'Enable exam and update dings' }).click();
+    await update({ examEndTime: Date.now() + 2_500 });
+    await lateSample.waitForFunction(() => document.querySelector('.header-time-remaining > span:last-child')?.textContent === '00:00:00', null, { timeout: 6_000 });
+    assert.equal(await lateSample.evaluate(() => window.lateStarts), 0, 'missing sample at expiry schedules no partial sequence');
+    await lateSample.unroute('**/sounds/TD_Default.wav');
+    await update({ examEndTime: Date.now() + 3_500 });
+    await lateSample.waitForFunction(() => window.sampleDecoded);
+    assert.equal(await lateSample.evaluate(() => window.lateStarts), 0, 'recovering asset does not replay old expiry or update');
+    await lateSample.waitForFunction(() => window.lateStarts === 3, null, { timeout: 6_000 });
+    await lateSample.close();
+
+    const decodeRetry = await browser.newPage();
+    decodeRetry.on('pageerror', error => errors.push(String(error)));
+    await decodeRetry.addInitScript(() => {
+        window.decodeAttempts = 0;
+        window.decodeSucceeded = false;
+        window.decodeStarts = 0;
+        const decode = OfflineAudioContext.prototype.decodeAudioData;
+        OfflineAudioContext.prototype.decodeAudioData = async function (bytes) {
+            window.decodeAttempts++;
+            if (window.decodeAttempts === 1) throw new Error('Transient decode failure');
+            const sample = await decode.call(this, bytes);
+            window.decodeSucceeded = true;
+            return sample;
+        };
+        const source = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            window.decodeStarts++;
+            return source.call(this);
+        };
+    });
+    await decodeRetry.goto(base);
+    await decodeRetry.waitForFunction(() => window.decodeAttempts === 1);
+    await decodeRetry.getByRole('button', { name: 'Enable exam and update dings' }).click();
+    await decodeRetry.waitForFunction(() => window.decodeSucceeded);
+    assert.equal(await decodeRetry.evaluate(() => window.decodeAttempts), 2, 'one retry after decode failure');
+    assert.equal(await decodeRetry.evaluate(() => window.decodeStarts), 0, 'decode recovery does not replay snapshot');
+    await update({ generalInstructions: 'Decoded after failure' });
+    await decodeRetry.getByText('Decoded after failure').waitFor();
+    await decodeRetry.waitForFunction(() => window.decodeStarts === 1);
+    await decodeRetry.close();
     assert.deepEqual(errors, [], 'no browser exceptions');
-    console.log('PASS: update dings single; expiry three at 350ms spacing, immediate mute cancellation, no replay, one-shot, rearmed, muted, initial-expired, and pre-exam paths verified.');
+    console.log('PASS: TD_Default fetch/decode recovery via gesture/cue, no replay or partial expiry; full nonoverlapping samples, mute cancellation, rearm, startup-expired, pre-exam.');
 } finally {
     await browser?.close();
     if (server) {

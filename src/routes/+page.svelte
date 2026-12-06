@@ -1,6 +1,7 @@
 <script lang="ts">
     import { fade } from "svelte/transition";
     import { onMount } from "svelte";
+    import { base } from "$app/paths";
     import { marked } from "marked";
     import DOMPurify from "dompurify";
     import { Volume2, VolumeX } from "lucide-svelte";
@@ -46,7 +47,24 @@
     let dingContext: AudioContext | undefined;
     let breakContext: AudioContext | undefined;
     let breakReady = $state(false);
-    const activeDings = new Set<{ oscillator: OscillatorNode; gain: GainNode }>();
+    let dingSample: AudioBuffer | undefined;
+    let dingLoad: Promise<void> | undefined;
+    let active = false;
+    const activeDings = new Set<AudioBufferSourceNode>();
+    function preloadDing() {
+        if (data.hostDings || !active || dingSample) return;
+        dingLoad ??= (async () => {
+            try {
+                const response = await fetch(`${base}/sounds/TD_Default.wav`);
+                if (!response.ok) return;
+                const bytes = await response.arrayBuffer();
+                if (!active) return;
+                const decoder = new OfflineAudioContext(1, 1, 44100);
+                const sample = await decoder.decodeAudioData(bytes);
+                if (active) dingSample = sample;
+            } catch { /* Missing or unsupported audio must not interrupt the viewer. */ }
+        })().finally(() => { dingLoad = undefined; });
+    }
     let previousExamRemaining: number | null = null;
     let breakMessageFontSize = $state('');
     const soundedBreaks = new Set<string>();
@@ -99,7 +117,8 @@
     );
 
     onMount(() => {
-        let active = true;
+        active = true;
+        preloadDing();
         let removeDingStateListener = () => {};
         let removeBreakStateListener = () => {};
         const clock = createServerClock(async () => {
@@ -130,7 +149,9 @@
             const remaining = showExam && now !== null && examState.examEndTime !== null
                 ? examState.examEndTime - now : null;
             if (!data.hostDings && previousExamRemaining !== null && previousExamRemaining > 0 && remaining !== null && remaining <= 0) {
-                for (let i = 0; i < 3; i++) playDing(i * 0.35);
+                if (dingSample) {
+                    for (let i = 0; i < 3; i++) playDing(i * (dingSample.duration + 0.08));
+                } else if (dingEnabled && dingContext?.state === 'running') preloadDing();
             }
             previousExamRemaining = remaining;
             if (showExam && clarificationSlides.length > 1) {
@@ -259,15 +280,15 @@
     async function toggleDing() {
         if (dingEnabled) {
             dingEnabled = false;
-            for (const { oscillator, gain } of activeDings) {
-                try { oscillator.stop(dingContext!.currentTime); } catch { /* Already ended. */ }
-                oscillator.disconnect();
-                gain.disconnect();
+            for (const source of activeDings) {
+                try { source.stop(dingContext!.currentTime); } catch { /* Already ended. */ }
+                source.disconnect();
             }
             activeDings.clear();
             return;
         }
         if (!window.AudioContext) return;
+        preloadDing();
         dingPending = true;
         try {
             dingContext ??= new AudioContext();
@@ -282,6 +303,7 @@
 
     async function enableBreakSound() {
         if (!breakContext) return;
+        preloadDing();
         try { await breakContext.resume(); } catch { /* Gesture remains available. */ }
         breakReady = breakContext.state === 'running';
     }
@@ -293,6 +315,7 @@
 
     async function enableSound() {
         if (dingPending) return;
+        preloadDing();
         dingPending = true;
         let resume: Promise<void> | undefined;
         try {
@@ -320,27 +343,18 @@
 
     function playDing(offset = 0, context = dingContext) {
         if (!context || context.state !== "running" || (context === dingContext && !dingEnabled)) return;
+        if (!dingSample) { preloadDing(); return; }
         try {
             const start = context.currentTime + offset;
-            const oscillator = context.createOscillator();
-            const gain = context.createGain();
-            oscillator.type = "sine";
-            oscillator.frequency.setValueAtTime(660, start);
-            oscillator.frequency.exponentialRampToValueAtTime(880, start + 0.12);
-            gain.gain.setValueAtTime(0.001, start);
-            gain.gain.exponentialRampToValueAtTime(0.025, start + 0.02);
-            gain.gain.exponentialRampToValueAtTime(0.001, start + 0.24);
-            oscillator.connect(gain);
-            gain.connect(context.destination);
-            oscillator.start(start);
-            oscillator.stop(start + 0.24);
-            const ding = { oscillator, gain };
-            if (context === dingContext) activeDings.add(ding);
-            oscillator.onended = () => {
-                activeDings.delete(ding);
-                oscillator.disconnect();
-                gain.disconnect();
+            const source = context.createBufferSource();
+            source.buffer = dingSample;
+            source.connect(context.destination);
+            if (context === dingContext) activeDings.add(source);
+            source.onended = () => {
+                activeDings.delete(source);
+                source.disconnect();
             };
+            source.start(start);
         } catch {
             // Audio may become unavailable without interrupting live updates.
         }
