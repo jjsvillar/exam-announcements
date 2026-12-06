@@ -109,6 +109,18 @@ try {
                     await page.locator('.exam-view').waitFor();
                     await page.waitForTimeout(2300);
                     assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 0, 'both browser ding paths suppressed');
+                    let hostClock = Date.parse('2026-01-01T09:04:58Z');
+                    await page.route('**/api/time', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ timestamp: hostClock, timeZone: 'UTC' }) }));
+                    await update({ examStartTime: Date.parse('2026-01-01T09:00:00Z'), examEndTime: Date.parse('2026-01-01T09:10:00Z'),
+                        breaks: [{ time: '09:05', message: 'Host owns this ding' }] });
+                    await page.waitForFunction(() => document.querySelector('.exam-view'));
+                    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+                    hostClock = Date.parse('2026-01-01T09:05:01Z');
+                    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+                    await page.getByText('Host owns this ding').waitFor();
+                    await page.waitForTimeout(1100);
+                    assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 0, 'host-owned break has no browser duplicate');
+                    assert.equal(await page.evaluate(() => window.audioCalls.resume.length), 0, 'host-owned break never unlocks browser ding audio');
                 } else {
                 assert.ok((await page.evaluate(() => window.audioCalls.resume.length)) > 0, 'startup tries native AudioContext');
                 const enable = page.getByRole('button', { name: 'Enable sound' });

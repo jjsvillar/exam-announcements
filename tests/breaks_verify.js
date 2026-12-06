@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { activeBreak, validBreaks, MAX_BREAK_MESSAGE_LENGTH } from '../src/lib/breaks.js';
+import { activeBreak, breakOccurrence, validBreaks, MAX_BREAK_MESSAGE_LENGTH } from '../src/lib/breaks.js';
 
 const schedule = [{ time: '09:05', message: 'Stretch and drink water.' }, { time: '13:30', message: 'Lunch break' }];
 assert.equal(validBreaks(schedule), true);
@@ -28,4 +28,10 @@ assert.equal(activeBreak(folded, second, 'America/New_York', date('2026-11-01T05
 assert.deepEqual(activeBreak(folded, second, 'America/New_York', date('2026-11-01T05:30:06Z')), folded[0]);
 assert.deepEqual(activeBreak(folded, second, 'America/New_York', date('2026-11-01T06:00:00Z')), folded[0]);
 assert.equal(activeBreak(folded, second + 10_000, 'America/New_York', date('2026-11-01T06:00:00Z')), null);
+assert.equal(breakOccurrence(schedule, date('2026-01-01T01:05:09.999Z'), 'Asia/Manila', date('2026-01-01T00:00:00Z'), null), '2026-01-01T09:05');
+assert.equal(breakOccurrence(schedule, date('2026-01-01T01:05:10Z'), 'Asia/Manila', date('2026-01-01T00:00:00Z'), null), null);
+assert.equal(breakOccurrence(schedule, date('2026-01-01T01:05:01Z'), 'Asia/Manila', date('2026-01-01T02:00:00Z'), null), null);
+assert.equal(breakOccurrence(schedule, date('2026-01-01T01:05:01Z'), 'Asia/Manila', date('2026-01-01T00:00:00Z'), date('2026-01-01T01:05:01Z')), null);
+assert.equal(breakOccurrence(folded, first, 'America/New_York', date('2026-11-01T05:00:00Z'), null), '2026-11-01T01:30');
+assert.equal(breakOccurrence(folded, second, 'America/New_York', date('2026-11-01T05:00:00Z'), null), null);
 console.log('Break schedule tests passed.');

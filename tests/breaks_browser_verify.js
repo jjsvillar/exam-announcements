@@ -1,3 +1,4 @@
+// @ts-nocheck Isolated browser instrumentation extends window at runtime.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -24,12 +25,19 @@ try {
     const realTime = await (await fetch(`${base}/api/time`)).json();
     assert.equal(typeof realTime.timestamp, 'number');
     assert.ok(realTime.timeZone);
-    browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', args: ['--no-sandbox'] });
+    browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'] });
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, timezoneId: 'America/New_York' });
     let serverClock = Date.parse('2026-01-01T13:30:05Z');
     let serverTimeZone = 'UTC';
     await context.route('**/api/time', route => route.fulfill({ status: 200, contentType: 'application/json', headers: { 'cache-control': 'no-store' }, body: JSON.stringify({ timestamp: serverClock, timeZone: serverTimeZone }) }));
     const admin = await context.newPage();
+    await admin.addInitScript(() => {
+        window.sseCount = 0;
+        const NativeEventSource = window.EventSource;
+        window.EventSource = class extends NativeEventSource {
+            constructor(...args) { super(...args); this.addEventListener('message', () => window.sseCount++); }
+        };
+    });
     /** @type {string[]} */
     const dialogs = [];
     admin.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
@@ -55,6 +63,16 @@ try {
     assert.equal(await admin.locator('#break-time-0').inputValue(), '13:30');
     assert.equal(await admin.locator('#break-message-1').inputValue(), 'Second message');
     const viewer = await context.newPage();
+    await viewer.addInitScript(() => {
+        window.dingStarts = [];
+        const native = AudioContext.prototype.createOscillator;
+        AudioContext.prototype.createOscillator = function () {
+            const oscillator = native.call(this);
+            const start = oscillator.start;
+            oscillator.start = function (when) { window.dingStarts.push(when); return start.call(this, when); };
+            return oscillator;
+        };
+    });
     await viewer.goto(base);
     const notice = viewer.locator('.break-notice');
     await notice.waitFor();
@@ -65,12 +83,24 @@ try {
     assert.equal(geometry.role, 'status');
     assert.equal(geometry.position, 'fixed');
     assert.ok(Math.abs(geometry.bounds.x + geometry.bounds.width / 2 - 640) < 2);
+    assert.ok(Math.abs(geometry.bounds.y + geometry.bounds.height / 2 - 400) < 2, 'popup vertically centered');
+    const matchBodySize = async () => {
+        await viewer.waitForFunction(() => {
+            const message = document.querySelector('.break-notice span');
+            const body = document.querySelector('.general-instructions-content');
+            return message && body && getComputedStyle(message).fontSize === getComputedStyle(body).fontSize;
+        });
+        return viewer.locator('.general-instructions-content').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    };
+    const defaultBodySize = await matchBodySize();
+    assert.ok(defaultBodySize > 0, 'default font matches actual general instructions body');
     await viewer.reload();
     await notice.waitFor();
     assert.equal(await notice.locator('span').innerText(), saved.breaks[0].message, 'refresh inside the scheduled window retains the notice');
     await admin.locator('#break-message-0').fill('Live replacement text');
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
     await viewer.getByText('Live replacement text').waitFor();
+    await admin.waitForFunction(() => window.sseCount >= 2); // Consume save acknowledgement before next draft.
     assert.equal(await notice.locator('span').innerText(), 'Live replacement text');
     await viewer.locator('.general-instructions-content strong').waitFor();
     await viewer.locator('.clarification-slide strong').waitFor();
@@ -78,6 +108,7 @@ try {
         assert.equal(await viewer.locator(selector).evaluate(el => getComputedStyle(el).color), 'rgb(11, 87, 66)');
     }
     assert.notEqual(await viewer.locator('.general-instructions-content p').evaluate(el => getComputedStyle(el).color), 'rgb(11, 87, 66)');
+    let adminAcks = 2;
     for (const message of ['x'.repeat(160), ('A long announcement with spaces. ').repeat(5).slice(0, 160)]) {
         await admin.locator('#break-message-0').fill(message);
         await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -86,6 +117,7 @@ try {
             if (attempt === 29) throw Error(`Break save did not persist: expected ${JSON.stringify(message)}, stored ${JSON.stringify(JSON.parse(await readFile(join(isolated, 'data/exam_state.json'), 'utf8')).breaks[0].message)}, dialogs ${JSON.stringify(dialogs)}`);
             await admin.waitForTimeout(100);
         }
+        await admin.waitForFunction(count => window.sseCount >= count, ++adminAcks);
         serverClock = Date.parse('2026-01-01T13:30:02Z');
         await viewer.reload();
         await viewer.setViewportSize({ width: 320, height: 568 });
@@ -93,8 +125,10 @@ try {
         assert.equal(await notice.locator('span').innerText(), message);
         const box = await notice.evaluate(el => ({ panel: el.getBoundingClientRect().toJSON(), text: el.querySelector('span')?.getBoundingClientRect().toJSON(), scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }));
         assert.ok(box.panel.x >= 0 && box.panel.right <= 320 && box.panel.y >= 0 && box.panel.bottom <= 568, JSON.stringify(box));
+        assert.ok(Math.abs(box.panel.x + box.panel.width / 2 - 160) < 2 && Math.abs(box.panel.y + box.panel.height / 2 - 284) < 2, 'compact popup centered on both axes');
+        assert.ok((await matchBodySize()) > 0, 'compact/fitted break message matches body');
         assert.ok(box.text.right <= box.panel.right && box.text.left >= box.panel.left, JSON.stringify(box));
-        assert.ok(box.scrollHeight <= box.clientHeight, 'bounded message fits the narrow popup without hidden text');
+        assert.ok(box.scrollHeight <= box.clientHeight, `bounded message fits the narrow popup without hidden text: ${JSON.stringify(box)}, font ${await matchBodySize()}`);
     }
     await admin.locator('#break-message-0').fill('x'.repeat(161));
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -146,7 +180,75 @@ try {
     await viewer.reload();
     await notice.waitFor();
     assert.equal(await notice.locator('span').innerText(), 'Fall break', 'second fold occurrence appears when first preceded exam start');
-    console.log('Browser: admin save/reopen/remove, API rejection, narrow messages, DST fold, live notice/window, and scoped bold colors passed.');
+
+    serverTimeZone = 'UTC';
+    serverClock = Date.parse('2026-01-01T09:04:58Z');
+    const dingState = { examStartTime: Date.parse('2026-01-01T09:00:00Z'), examEndTime: Date.parse('2026-01-01T09:10:00Z'),
+        generalInstructions: 'A long instruction paragraph that must shrink to fit the actual panel.\n\n'.repeat(150),
+        breaks: [{ time: '09:05', message: 'First ding' }, { time: '09:06', message: 'Second ding' }] };
+    assert.equal((await fetch(`${base}/api/state`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dingState) })).status, 200);
+    await viewer.setViewportSize({ width: 1280, height: 800 });
+    await viewer.reload();
+    await viewer.getByRole('button', { name: 'Enable break sound' }).waitFor({ state: 'hidden' });
+    await viewer.waitForFunction(defaultSize => {
+        const body = document.querySelector('.general-instructions-content');
+        return body && parseFloat(getComputedStyle(body).fontSize) < defaultSize;
+    }, defaultBodySize);
+    assert.equal(await viewer.evaluate(() => window.dingStarts.length), 0, 'sound activation does not replay');
+    const jumpClock = async timestamp => {
+        serverClock = Date.parse(timestamp);
+        await viewer.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    };
+    await jumpClock('2026-01-01T09:05:01Z');
+    await viewer.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    assert.equal(await notice.locator('span').innerText(), 'First ding');
+    assert.ok((await matchBodySize()) < defaultBodySize, 'fitted break message follows shrunken body');
+    assert.equal(await viewer.locator('.header-time-remaining').isVisible(), true, 'timer remains visible beneath nonmodal notice');
+    assert.equal((await notice.evaluate(el => el.getBoundingClientRect().toJSON())).x > 0, true);
+    assert.equal((await fetch(`${base}/api/state`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ breaks: [{ time: '09:05', message: 'Edited first' }, dingState.breaks[1]] }) })).status, 200);
+    await notice.locator('span').getByText('Edited first').waitFor();
+    assert.equal(await viewer.evaluate(() => window.dingStarts.length), 1, 'message edit and duplicate SSE do not replay');
+    await viewer.reload();
+    await notice.waitFor();
+    assert.equal(await viewer.evaluate(() => window.dingStarts.length), 0, 'reload in window starts silently');
+    await viewer.getByRole('button', { name: 'Enable break sound' }).waitFor({ state: 'hidden' });
+    await jumpClock('2026-01-01T09:06:01Z');
+    await viewer.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    assert.equal(await notice.locator('span').innerText(), 'Second ding', 'distinct break re-arms');
+    await jumpClock('2026-01-01T09:06:15Z');
+    await notice.waitFor({ state: 'detached' });
+    assert.equal(await viewer.evaluate(() => window.dingStarts.length), 1, 'no missed-window ding');
+
+    serverClock = Date.parse('2026-01-01T09:04:58Z');
+    const blocked = await context.newPage();
+    await blocked.addInitScript(() => {
+        window.dingStarts = [];
+        let gesture = false;
+        document.addEventListener('click', () => { gesture = true; }, true);
+        const resume = AudioContext.prototype.resume;
+        AudioContext.prototype.resume = function () {
+            if (!gesture) { void this.suspend(); return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError')); }
+            return resume.call(this);
+        };
+        const native = AudioContext.prototype.createOscillator;
+        AudioContext.prototype.createOscillator = function () {
+            const oscillator = native.call(this);
+            const start = oscillator.start;
+            oscillator.start = function (when) { window.dingStarts.push(when); return start.call(this, when); };
+            return oscillator;
+        };
+    });
+    await blocked.goto(base);
+    const fallback = blocked.getByRole('button', { name: 'Enable break sound' });
+    await fallback.waitFor();
+    assert.equal(await blocked.evaluate(() => window.dingStarts.length), 0, 'blocked startup is silent');
+    await fallback.click();
+    await fallback.waitFor({ state: 'hidden' });
+    serverClock = Date.parse('2026-01-01T09:05:01Z');
+    await blocked.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await blocked.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    await blocked.close();
+    console.log('Browser: admin save/reopen/remove, API rejection, narrow messages, DST fold, centered fitted notice, and native one-shot break dings passed.');
 } finally {
     await browser?.close();
     server.kill('SIGTERM');

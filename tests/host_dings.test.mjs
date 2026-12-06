@@ -72,6 +72,11 @@ test('native fetch refuses an SSE redirect to another local origin', async () =>
     destination.listen(0, '127.0.0.1');
     await once(destination, 'listening');
     const source = createServer((request, response) => {
+        if (request.url === '/api/time') {
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ timestamp: 1000, timeZone: 'UTC' }));
+            return;
+        }
         assert.equal(request.url, '/api/events');
         response.writeHead(302, { Location: `http://127.0.0.1:${destination.address().port}/api/events` });
         response.end();
@@ -97,6 +102,11 @@ test('native fetch refuses an SSE redirect to another local origin', async () =>
 test('disposable SSE: silent seed/reconnect, canonical updates, expiry, re-arm and stop', async () => {
     const clients = new Set();
     const server = createServer((request, response) => {
+        if (request.url === '/api/time') {
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ timestamp: time, timeZone: 'UTC' }));
+            return;
+        }
         assert.equal(request.url, '/api/events');
         response.writeHead(200, { 'Content-Type': 'text/event-stream' });
         connections++;
@@ -154,6 +164,73 @@ test('disposable SSE: silent seed/reconnect, canonical updates, expiry, re-arm a
         await running;
         assert.equal(played.length, 17, 'state edit across zero plays one update and three expiry dings');
         assert.deepEqual(errors, []);
+    } finally {
+        await worker.stop();
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+});
+
+test('host uses server clock for one break ding per occurrence; edit/reconnect never replay', async () => {
+    const clients = new Set();
+    let connections = 0;
+    const start = Date.parse('2026-01-01T09:04:58Z');
+    let elapsed = 0;
+    let state = { examStartTime: start - 1000, examEndTime: start + 120000,
+        breaks: [{ time: '09:05', message: 'First' }, { time: '09:06', message: 'Second' }] };
+    const played = [];
+    let muted = true;
+    const server = createServer((request, response) => {
+        if (request.url === '/api/time') {
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ timestamp: start + elapsed, timeZone: 'UTC' }));
+            return;
+        }
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        connections++;
+        clients.add(response);
+        response.on('close', () => clients.delete(response));
+        response.write(`data: ${JSON.stringify(state)}\n\n`);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const worker = createHostDings({ url: `http://127.0.0.1:${server.address().port}/api/events`,
+        now: () => 1_000_000 + elapsed, tickMs: 5,
+        audio: createMacAudio(async (exe, args) => {
+            if (exe === '/usr/bin/afplay') {
+                assert.equal(muted, false, 'adapter unmutes only during scheduled sound');
+                played.push(elapsed);
+                return { stdout: '' };
+            }
+            if (args[1].startsWith('output muted')) return { stdout: String(muted) };
+            muted = args[1].endsWith('true');
+            return { stdout: '' };
+        }) });
+    const broadcast = (patch) => {
+        state = { ...state, ...patch };
+        for (const client of clients) client.write(`data: ${JSON.stringify(state)}\n\n`);
+    };
+    try {
+        const running = worker.start();
+        await eventually(() => clients.size === 1);
+        elapsed = 3000;
+        await eventually(() => played.length === 1);
+        await eventually(() => muted === true);
+        broadcast({ breaks: [{ ...state.breaks[0], message: 'Edited' }, state.breaks[1]] });
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(played.length, 1);
+        for (const client of clients) client.end();
+        await eventually(() => connections === 2 && clients.size === 1);
+        await new Promise(resolve => setTimeout(resolve, 30)); // Allow reconnect seed frame to be consumed.
+        assert.equal(played.length, 1);
+        elapsed = 63000;
+        await eventually(() => played.length === 2);
+        await eventually(() => muted === true);
+        elapsed = 74000;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(played.length, 2, 'missed window never queues a ding');
+        await worker.stop();
+        await running;
     } finally {
         await worker.stop();
         server.closeAllConnections();

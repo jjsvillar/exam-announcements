@@ -5,7 +5,7 @@
     import DOMPurify from "dompurify";
     import { Volume2, VolumeX } from "lucide-svelte";
     import type { ExamState } from "$lib/types";
-    import { activeBreak } from "$lib/breaks.js";
+    import { activeBreak, breakOccurrence } from "$lib/breaks.js";
     import type { PageData } from './$types';
     let { data }: { data: PageData } = $props();
     import { createServerClock } from "$lib/server-clock.js";
@@ -44,8 +44,26 @@
     let dingPending = $state(false);
     let musicReady = $state(false);
     let dingContext: AudioContext | undefined;
+    let breakContext: AudioContext | undefined;
+    let breakReady = $state(false);
     const activeDings = new Set<{ oscillator: OscillatorNode; gain: GainNode }>();
     let previousExamRemaining: number | null = null;
+    let breakMessageFontSize = $state('');
+    const soundedBreaks = new Set<string>();
+    let breakSeeded = false;
+    let receivedState = false;
+    function checkBreak() {
+        if (now === null || !hostTimeZone || !receivedState) return;
+        const occurrence = breakOccurrence(examState.breaks, now, hostTimeZone, examState.examStartTime, examState.examEndTime);
+        if (!breakSeeded) {
+            // Reloads inside the 10-second window seed silently; edits cannot replay a key.
+            if (occurrence) soundedBreaks.add(occurrence);
+            breakSeeded = true;
+        } else if (occurrence && !soundedBreaks.has(occurrence)) {
+            soundedBreaks.add(occurrence);
+            if (!data.hostDings) playBreakDing();
+        }
+    }
     // SSE connection
     let eventSource: EventSource;
 
@@ -83,6 +101,7 @@
     onMount(() => {
         let active = true;
         let removeDingStateListener = () => {};
+        let removeBreakStateListener = () => {};
         const clock = createServerClock(async () => {
             const response = await fetch("/api/time", { cache: "no-store" });
             if (!response.ok) throw new Error("Host time unavailable");
@@ -107,6 +126,7 @@
         document.addEventListener("visibilitychange", onVisibilityChange);
         const interval = setInterval(() => {
             now = clock.now();
+            checkBreak();
             const remaining = showExam && now !== null && examState.examEndTime !== null
                 ? examState.examEndTime - now : null;
             if (!data.hostDings && previousExamRemaining !== null && previousExamRemaining > 0 && remaining !== null && remaining <= 0) {
@@ -177,7 +197,6 @@
             }
         }, 1000);
 
-        let receivedState = false;
         eventSource = new EventSource("/api/events");
         eventSource.onmessage = (event) => {
             const nextState: ExamState = JSON.parse(event.data);
@@ -193,6 +212,15 @@
             }
             if (nextState.audioUrl !== examState.audioUrl) musicReady = false;
             examState = nextState;
+            if (!data.hostDings && !data.forceAudio && nextState.breaks?.length && !breakContext && window.AudioContext) {
+                const context = breakContext = new AudioContext();
+                const syncBreakState = () => { if (active && breakContext === context) breakReady = context.state === 'running'; };
+                context.addEventListener('statechange', syncBreakState);
+                removeBreakStateListener = () => context.removeEventListener('statechange', syncBreakState);
+                syncBreakState();
+                void context.resume().then(syncBreakState, syncBreakState);
+            }
+            checkBreak();
 
             // Apply Theme
             if (examState.theme === "light") {
@@ -217,12 +245,14 @@
         return () => {
             active = false;
             removeDingStateListener();
+            removeBreakStateListener();
             document.removeEventListener("visibilitychange", onVisibilityChange);
             clearInterval(resyncInterval);
             if (eventSource) eventSource.close();
             clearInterval(interval);
             dingEnabled = false;
             void dingContext?.close().catch(() => {});
+            void breakContext?.close().catch(() => {});
         };
     });
 
@@ -248,6 +278,17 @@
         } finally {
             dingPending = false;
         }
+    }
+
+    async function enableBreakSound() {
+        if (!breakContext) return;
+        try { await breakContext.resume(); } catch { /* Gesture remains available. */ }
+        breakReady = breakContext.state === 'running';
+    }
+
+    function playBreakDing() {
+        if (data.forceAudio) playDing();
+        else if (breakReady && breakContext?.state === 'running') playDing(0, breakContext);
     }
 
     async function enableSound() {
@@ -277,12 +318,12 @@
         }
     });
 
-    function playDing(offset = 0) {
-        if (!dingEnabled || dingContext?.state !== "running") return;
+    function playDing(offset = 0, context = dingContext) {
+        if (!context || context.state !== "running" || (context === dingContext && !dingEnabled)) return;
         try {
-            const start = dingContext.currentTime + offset;
-            const oscillator = dingContext.createOscillator();
-            const gain = dingContext.createGain();
+            const start = context.currentTime + offset;
+            const oscillator = context.createOscillator();
+            const gain = context.createGain();
             oscillator.type = "sine";
             oscillator.frequency.setValueAtTime(660, start);
             oscillator.frequency.exponentialRampToValueAtTime(880, start + 0.12);
@@ -290,11 +331,11 @@
             gain.gain.exponentialRampToValueAtTime(0.025, start + 0.02);
             gain.gain.exponentialRampToValueAtTime(0.001, start + 0.24);
             oscillator.connect(gain);
-            gain.connect(dingContext.destination);
+            gain.connect(context.destination);
             oscillator.start(start);
             oscillator.stop(start + 0.24);
             const ding = { oscillator, gain };
-            activeDings.add(ding);
+            if (context === dingContext) activeDings.add(ding);
             oscillator.onended = () => {
                 activeDings.delete(ding);
                 oscillator.disconnect();
@@ -354,13 +395,16 @@
             element.style.fontSize = "";
             const maximum = parseFloat(getComputedStyle(element).fontSize);
             const minimum = Math.min(16, maximum);
+            const syncBreakSize = () => {
+                if (element === generalInstructionsDiv) breakMessageFontSize = getComputedStyle(element).fontSize;
+            };
             const fits = () =>
                 element.scrollHeight <= element.clientHeight + 1 &&
                 element.scrollWidth <= element.clientWidth + 1;
 
-            if (fits()) return;
+            if (fits()) { syncBreakSize(); return; }
             element.style.fontSize = `${minimum}px`;
-            if (!fits()) return; // Keep readable text scrollable when even the floor cannot fit.
+            if (!fits()) { syncBreakSize(); return; } // Keep readable text scrollable when even the floor cannot fit.
 
             let low = minimum;
             let high = maximum;
@@ -371,6 +415,7 @@
                 else high = middle;
             }
             element.style.fontSize = `${low}px`;
+            syncBreakSize();
         };
         const schedule = () => {
             if (destroyed) return;
@@ -486,7 +531,7 @@
 
 {#if data.forceAudio}
     {#if needsSoundGesture}
-        <button class="ding-toggle" onclick={enableSound} disabled={dingPending}>Enable sound</button>
+        <button class="ding-toggle" onclick={enableSound} disabled={dingPending}>Enable sound for exam, updates and breaks</button>
     {/if}
 {:else if !data.hostDings}
     <button
@@ -497,6 +542,9 @@
     >
         {dingEnabled ? "Mute exam and update dings" : "Enable exam and update dings"}
     </button>
+{/if}
+{#if !data.hostDings && !data.forceAudio && examState.breaks?.length && !breakReady}
+    <button class="ding-toggle break-sound-toggle" onclick={enableBreakSound}>Enable break sound</button>
 {/if}
 
 <div class="page-container">
@@ -596,7 +644,7 @@
             {#if visibleBreak}
                 <div class="break-notice" role="status" aria-live="polite">
                     <strong>Break at {visibleBreak.time}</strong>
-                    <span>{visibleBreak.message}</span>
+                    <span style:font-size={breakMessageFontSize || undefined}>{visibleBreak.message}</span>
                 </div>
             {/if}
         </div>
@@ -607,12 +655,11 @@
     .break-notice {
         position: fixed;
         left: 50%;
-        bottom: 1.5rem;
-        transform: translateX(-50%);
+        top: 50%;
+        transform: translate(-50%, -50%);
         z-index: 30;
         box-sizing: border-box;
-        width: max-content;
-        max-width: min(90vw, 38rem);
+        width: min(calc(100vw - 2rem), 42rem);
         max-height: calc(100dvh - 3rem);
         overflow: auto;
         overflow-wrap: anywhere;
@@ -627,6 +674,12 @@
         pointer-events: auto;
     }
     .break-notice strong, .break-notice span { display: block; }
+
+    .break-notice span {
+        margin-top: 0.35rem;
+        font-weight: 700;
+        line-height: 1.05;
+    }
     .page-container {
         position: relative;
         z-index: 10;
@@ -685,6 +738,7 @@
         color: white;
         cursor: pointer;
     }
+    .break-sound-toggle { bottom: 80px; }
 
     /* Timer View */
     .timer-view {
