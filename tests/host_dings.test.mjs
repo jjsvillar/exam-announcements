@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { homedir } from 'node:os';
 import { once } from 'node:events';
 import { createMacAudio } from '../host-dings/audio.mjs';
 import { createHostDings } from '../host-dings/worker.mjs';
@@ -27,7 +28,7 @@ test('native adapter restores prior mute on success, failure and service abort; 
                     return { stdout: '' };
                 }
                 assert.equal(exe, '/usr/bin/afplay');
-                assert.deepEqual(args, ['/System/Library/Sounds/Glass.aiff']);
+                assert.deepEqual(args, [`${homedir()}/Library/Sounds/TD_Default.wav`]);
                 if (outcome === 'failure') throw new Error('play failed');
                 if (outcome === 'stop') { controller.abort(); throw controller.signal.reason; }
                 return { stdout: '' };
