@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      TZ: ${EXAM_TIME_ZONE:-Asia/Manila}
+      HOST: 0.0.0.0
+      PORT: "3000"
+      ORIGIN: http://localhost:3000
+      BODY_SIZE_LIMIT: 50M
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
