@@ -5,6 +5,8 @@
     import DOMPurify from "dompurify";
     import { Volume2, VolumeX } from "lucide-svelte";
     import type { ExamState } from "$lib/types";
+    import type { PageData } from './$types';
+    let { data }: { data: PageData } = $props();
     import { createServerClock } from "$lib/server-clock.js";
     import {
         formatCurrentTime,
@@ -35,9 +37,10 @@
 
     // Multimedia
     let audioEl: HTMLAudioElement | undefined = $state();
-    let isMuted = $state(true); // Default to muted for policy compliance
+    let isMuted = $state(true); // Ordinary mode remains muted by default.
     let dingEnabled = $state(false);
     let dingPending = $state(false);
+    let musicReady = $state(false);
     let dingContext: AudioContext | undefined;
     const activeDings = new Set<{ oscillator: OscillatorNode; gain: GainNode }>();
     let previousExamRemaining: number | null = null;
@@ -57,6 +60,8 @@
     const showExam = $derived(
         now !== null && examState.examStartTime !== null && startTimeLeft === 0,
     );
+    const needsSoundGesture = $derived((!data.hostDings && !dingEnabled) ||
+        (!!examState.audioUrl && now !== null && examState.examStartTime !== null && !showExam && !musicReady));
     const startTimeString = $derived(formatDuration(startTimeLeft));
     const endTimeString = $derived(formatExamTimeRemaining(endTimeLeft));
     const endTimeUrgency = $derived(getExamTimeUrgency(endTimeLeft));
@@ -70,6 +75,7 @@
 
     onMount(() => {
         let active = true;
+        let removeDingStateListener = () => {};
         const clock = createServerClock(async () => {
             const response = await fetch("/api/time", { cache: "no-store" });
             if (!response.ok) throw new Error("Host time unavailable");
@@ -96,7 +102,7 @@
             now = clock.now();
             const remaining = showExam && now !== null && examState.examEndTime !== null
                 ? examState.examEndTime - now : null;
-            if (previousExamRemaining !== null && previousExamRemaining > 0 && remaining !== null && remaining <= 0) {
+            if (!data.hostDings && previousExamRemaining !== null && previousExamRemaining > 0 && remaining !== null && remaining <= 0) {
                 for (let i = 0; i < 3; i++) playDing(i * 0.35);
             }
             previousExamRemaining = remaining;
@@ -118,8 +124,10 @@
                 if (showExam) {
                     audioEl.pause();
                     audioEl.currentTime = 0;
-                    isMuted = true;
-                    audioEl.muted = true;
+                    if (!data.forceAudio) {
+                        isMuted = true;
+                        audioEl.muted = true;
+                    }
                 } else if (examState.examStartTime !== null) {
                     // ... (audio logic continues)
                     const duration = audioEl.duration;
@@ -155,7 +163,7 @@
                     }
 
                     // Ensure playback if not muted
-                    if (!isMuted && audioEl.paused) {
+                    if ((data.forceAudio || !isMuted) && audioEl.paused) {
                         audioEl.play().catch(() => {});
                     }
                 }
@@ -165,18 +173,19 @@
         let receivedState = false;
         eventSource = new EventSource("/api/events");
         eventSource.onmessage = (event) => {
-            const data: ExamState = JSON.parse(event.data);
-            if (receivedState && (
-                data.generalInstructions !== examState.generalInstructions ||
-                data.clarifications !== examState.clarifications ||
-                data.examEndTime !== examState.examEndTime
+            const nextState: ExamState = JSON.parse(event.data);
+            if (!data.hostDings && receivedState && (
+                nextState.generalInstructions !== examState.generalInstructions ||
+                nextState.clarifications !== examState.clarifications ||
+                nextState.examEndTime !== examState.examEndTime
             )) playDing();
             receivedState = true;
-            if (data.clarifications !== examState.clarifications) {
+            if (nextState.clarifications !== examState.clarifications) {
                 clarificationSlideIndex = 0;
                 clarificationSlideSeconds = 0;
             }
-            examState = data;
+            if (nextState.audioUrl !== examState.audioUrl) musicReady = false;
+            examState = nextState;
 
             // Apply Theme
             if (examState.theme === "light") {
@@ -186,8 +195,21 @@
             }
         };
 
+        if (data.forceAudio && !data.hostDings && window.AudioContext) {
+            // Autoplay is best-effort; a blocked context needs the visible gesture.
+            const context = dingContext = new AudioContext();
+            const syncDingState = () => {
+                if (active && dingContext === context) dingEnabled = context.state === 'running';
+            };
+            context.addEventListener('statechange', syncDingState);
+            removeDingStateListener = () => context.removeEventListener('statechange', syncDingState);
+            syncDingState();
+            void context.resume().then(syncDingState, syncDingState);
+        }
+
         return () => {
             active = false;
+            removeDingStateListener();
             document.removeEventListener("visibilitychange", onVisibilityChange);
             clearInterval(resyncInterval);
             if (eventSource) eventSource.close();
@@ -220,6 +242,33 @@
             dingPending = false;
         }
     }
+
+    async function enableSound() {
+        if (dingPending) return;
+        dingPending = true;
+        let resume: Promise<void> | undefined;
+        try {
+            if (!data.hostDings && window.AudioContext) {
+                dingContext ??= new AudioContext();
+                resume = dingContext.resume();
+            }
+        } catch { dingEnabled = false; }
+        let playback: Promise<void> | undefined;
+        if (audioEl && examState.audioUrl && now !== null && examState.examStartTime !== null && !showExam) {
+            audioEl.muted = false;
+            try { playback = audioEl.play(); } catch { /* Gesture remains available. */ }
+        }
+        await Promise.allSettled([resume, playback].filter((request): request is Promise<void> => !!request));
+        dingEnabled = dingContext?.state === 'running';
+        dingPending = false;
+    }
+
+    $effect(() => {
+        if (data.forceAudio && audioEl && examState.audioUrl && now !== null && examState.examStartTime !== null && !showExam) {
+            audioEl.muted = false;
+            void audioEl.play().catch(() => {});
+        }
+    });
 
     function playDing(offset = 0) {
         if (!dingEnabled || dingContext?.state !== "running") return;
@@ -411,27 +460,37 @@
         bind:this={audioEl}
         src={examState.audioUrl}
         preload="auto"
-        muted={isMuted}
+        muted={data.forceAudio ? false : isMuted}
         loop
+        onplay={() => musicReady = true}
+        onpause={() => musicReady = false}
     ></audio>
 
-    <button class="mute-toggle" onclick={toggleMute}>
-        {#if isMuted}
-            <VolumeX size={24} />
-        {:else}
-            <Volume2 size={24} />
-        {/if}
-    </button>
+    {#if !data.forceAudio}
+        <button class="mute-toggle" onclick={toggleMute} aria-label={isMuted ? 'Unmute countdown audio' : 'Mute countdown audio'}>
+            {#if isMuted}
+                <VolumeX size={24} />
+            {:else}
+                <Volume2 size={24} />
+            {/if}
+        </button>
+    {/if}
 {/if}
 
-<button
-    class="ding-toggle"
-    onclick={toggleDing}
-    disabled={dingPending || typeof AudioContext === "undefined"}
-    aria-pressed={dingEnabled}
->
-    {dingEnabled ? "Mute exam and update dings" : "Enable exam and update dings"}
-</button>
+{#if data.forceAudio}
+    {#if needsSoundGesture}
+        <button class="ding-toggle" onclick={enableSound} disabled={dingPending}>Enable sound</button>
+    {/if}
+{:else if !data.hostDings}
+    <button
+        class="ding-toggle"
+        onclick={toggleDing}
+        disabled={dingPending || typeof AudioContext === "undefined"}
+        aria-pressed={dingEnabled}
+    >
+        {dingEnabled ? "Mute exam and update dings" : "Enable exam and update dings"}
+    </button>
+{/if}
 
 <div class="page-container">
     {#if !showExam}
