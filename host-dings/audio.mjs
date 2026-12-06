@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
-const sound = '/System/Library/Sounds/Glass.aiff';
+const sound = join(homedir(), 'Library', 'Sounds', 'TD_Default.wav');
 
-// Only fixed commands and a bundled system sound are ever passed to native processes.
+// Only fixed commands and a fixed user sound path are ever passed to native processes.
 export function createMacAudio(command = run) {
     const osa = (script) => command('/usr/bin/osascript', ['-e', script], { timeout: 5000 });
     return {
