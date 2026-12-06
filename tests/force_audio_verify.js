@@ -53,8 +53,10 @@ try {
             const page = await browser.newPage();
             const errors = [];
             page.on('pageerror', error => errors.push(String(error)));
+            const sampleRequests = [];
+            page.on('request', request => { if (request.url().endsWith('/sounds/TD_Default.wav')) sampleRequests.push(request.url()); });
             await page.addInitScript(forceBlocked => {
-                window.audioCalls = { oscillator: [], play: [], resume: [] };
+                window.audioCalls = { sample: [], play: [], resume: [] };
                 window.soundGesture = false;
                 document.addEventListener('click', () => { window.soundGesture = true; }, true);
                 window.sseCount = 0;
@@ -70,12 +72,12 @@ try {
                         return Promise.reject(new DOMException('Synthetic autoplay refusal', 'NotAllowedError'));
                     return originalResume.call(this);
                 };
-                const originalOscillator = AudioContext.prototype.createOscillator;
-                AudioContext.prototype.createOscillator = function () {
-                    const oscillator = originalOscillator.call(this);
-                    const originalStart = oscillator.start;
-                    oscillator.start = function (time) { window.audioCalls.oscillator.push(time); return originalStart.call(this, time); };
-                    return oscillator;
+                const originalSource = AudioContext.prototype.createBufferSource;
+                AudioContext.prototype.createBufferSource = function () {
+                    const source = originalSource.call(this);
+                    const originalStart = source.start;
+                    source.start = function (time) { window.audioCalls.sample.push({ time, duration: this.buffer?.duration }); return originalStart.call(this, time); };
+                    return source;
                 };
                 const originalPlay = HTMLMediaElement.prototype.play;
                 HTMLMediaElement.prototype.play = function () {
@@ -91,7 +93,7 @@ try {
             const video = page.locator('video.bg-media');
             await audio.waitFor({ state: 'attached' }); await video.waitFor();
             assert.equal(await video.evaluate(el => el.muted), true, 'background video always silent');
-            assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 0, 'initial state is silent');
+            assert.equal(await page.evaluate(() => window.audioCalls.sample.length), 0, 'initial state is silent');
             if (forced) {
                 assert.equal(await page.locator('.mute-toggle').count(), 0, 'no music mute toggle');
                 assert.equal(await page.getByRole('button', { name: 'Mute exam and update dings' }).count(), 0, 'no ding mute toggle');
@@ -108,7 +110,7 @@ try {
                     await update({ examStartTime: Date.now() - 60000, examEndTime: Date.now() + 1800 });
                     await page.locator('.exam-view').waitFor();
                     await page.waitForTimeout(2300);
-                    assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 0, 'both browser ding paths suppressed');
+                    assert.equal(await page.evaluate(() => window.audioCalls.sample.length), 0, 'both browser ding paths suppressed');
                     let hostClock = Date.parse('2026-01-01T09:04:58Z');
                     await page.route('**/api/time', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ timestamp: hostClock, timeZone: 'UTC' }) }));
                     await update({ examStartTime: Date.parse('2026-01-01T09:00:00Z'), examEndTime: Date.parse('2026-01-01T09:10:00Z'),
@@ -119,8 +121,9 @@ try {
                     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
                     await page.getByText('Host owns this ding').waitFor();
                     await page.waitForTimeout(1100);
-                    assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 0, 'host-owned break has no browser duplicate');
+                    assert.equal(await page.evaluate(() => window.audioCalls.sample.length), 0, 'host-owned break has no browser duplicate');
                     assert.equal(await page.evaluate(() => window.audioCalls.resume.length), 0, 'host-owned break never unlocks browser ding audio');
+                    assert.equal(sampleRequests.length, 0, 'host mode does not fetch browser sample');
                 } else {
                 assert.ok((await page.evaluate(() => window.audioCalls.resume.length)) > 0, 'startup tries native AudioContext');
                 const enable = page.getByRole('button', { name: 'Enable sound' });
@@ -147,20 +150,21 @@ try {
                 assert.ok(recovery.play.some(call => call.gesture && !call.muted), 'native unmuted media play requested in same gesture');
                 await update({ generalInstructions: 'Changed', clarifications: 'Changed' });
                 await page.waitForFunction(() => window.sseCount >= 2);
-                await page.waitForFunction(() => window.audioCalls.oscillator.length === 1);
-                assert.equal(await page.evaluate(() => window.audioCalls.oscillator.length), 1, 'one update ding');
+                await page.waitForFunction(() => window.audioCalls.sample.length === 1);
+                assert.equal(await page.evaluate(() => window.audioCalls.sample.length), 1, 'one update ding');
                 await update({ examStartTime: Date.now() - 60000, examEndTime: Date.now() + 3500 });
                 await page.locator('.exam-view').waitFor();
-                await page.waitForFunction(() => window.audioCalls.oscillator.length === 5, null, { timeout: 7000 });
-                const starts = await page.evaluate(() => window.audioCalls.oscillator);
-                assert.ok(Math.abs(starts[3] - starts[2] - 0.35) < 0.02 && Math.abs(starts[4] - starts[3] - 0.35) < 0.02, 'three expiry dings at 350ms spacing');
+                await page.waitForFunction(() => window.audioCalls.sample.length === 5, null, { timeout: 7000 });
+                const starts = await page.evaluate(() => window.audioCalls.sample);
+                assert.ok(starts.every(start => Math.abs(start.duration - 1.3667) < 0.01), 'every ding plays full sample');
+                assert.ok(Math.abs(starts[3].time - starts[2].time - starts[2].duration - 0.08) < 0.02 && Math.abs(starts[4].time - starts[3].time - starts[3].duration - 0.08) < 0.02, 'three expiry samples do not overlap');
                 assert.equal(await audio.evaluate(el => el.paused), true, 'countdown audio stops at exam');
                 await update({ examEndTime: Date.now() - 5000 });
                 const expired = await browser.newPage();
                 await expired.addInitScript(() => {
                     window.starts = 0;
-                    const original = AudioContext.prototype.createOscillator;
-                    AudioContext.prototype.createOscillator = function () { window.starts++; return original.call(this); };
+                    const original = AudioContext.prototype.createBufferSource;
+                    AudioContext.prototype.createBufferSource = function () { window.starts++; return original.call(this); };
                 });
                 await expired.goto(base);
                 await expired.locator('.exam-view').waitFor();

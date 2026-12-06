@@ -80,6 +80,10 @@ the saved exam state and uploaded media. A single server process owns live
 updates, so run one production instance. Rebuild and restart after source
 changes; `.env` changes only need a restart.
 
+Browser break, update and exam-end dings use the bundled
+`static/sounds/TD_Default.wav` on every platform (including Windows); keep it
+with the app when rebuilding. It is separate from uploaded background media.
+
 ## Previewing a build
 
 For a temporary local preview, use `pnpm run preview --host 0.0.0.0` after

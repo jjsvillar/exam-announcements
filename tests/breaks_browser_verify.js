@@ -65,12 +65,12 @@ try {
     const viewer = await context.newPage();
     await viewer.addInitScript(() => {
         window.dingStarts = [];
-        const native = AudioContext.prototype.createOscillator;
-        AudioContext.prototype.createOscillator = function () {
-            const oscillator = native.call(this);
-            const start = oscillator.start;
-            oscillator.start = function (when) { window.dingStarts.push(when); return start.call(this, when); };
-            return oscillator;
+        const native = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            const source = native.call(this);
+            const start = source.start;
+            source.start = function (when) { window.dingStarts.push({ when, duration: this.buffer?.duration }); return start.call(this, when); };
+            return source;
         };
     });
     await viewer.goto(base);
@@ -190,6 +190,9 @@ try {
     await viewer.setViewportSize({ width: 1280, height: 800 });
     await viewer.reload();
     await viewer.getByRole('button', { name: 'Enable break sound' }).waitFor({ state: 'hidden' });
+    await viewer.getByRole('button', { name: 'Enable exam and update dings' }).click();
+    await viewer.getByRole('button', { name: 'Mute exam and update dings' }).click();
+    assert.equal(await viewer.getByRole('button', { name: 'Enable break sound' }).count(), 0, 'regular mute leaves break context ready');
     await viewer.waitForFunction(defaultSize => {
         const body = document.querySelector('.general-instructions-content');
         return body && parseFloat(getComputedStyle(body).fontSize) < defaultSize;
@@ -201,6 +204,7 @@ try {
     };
     await jumpClock('2026-01-01T09:05:01Z');
     await viewer.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    assert.ok(Math.abs((await viewer.evaluate(() => window.dingStarts[0].duration)) - 1.3667) < 0.01, 'break plays full sample');
     assert.equal(await notice.locator('span').innerText(), 'First ding');
     assert.ok((await matchBodySize()) < defaultBodySize, 'fitted break message follows shrunken body');
     assert.equal(await viewer.locator('.header-time-remaining').isVisible(), true, 'timer remains visible beneath nonmodal notice');
@@ -214,6 +218,7 @@ try {
     await viewer.getByRole('button', { name: 'Enable break sound' }).waitFor({ state: 'hidden' });
     await jumpClock('2026-01-01T09:06:01Z');
     await viewer.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    assert.ok(Math.abs((await viewer.evaluate(() => window.dingStarts[0].duration)) - 1.3667) < 0.01, 'second break plays full sample');
     assert.equal(await notice.locator('span').innerText(), 'Second ding', 'distinct break re-arms');
     await jumpClock('2026-01-01T09:06:15Z');
     await notice.waitFor({ state: 'detached' });
@@ -230,12 +235,12 @@ try {
             if (!gesture) { void this.suspend(); return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError')); }
             return resume.call(this);
         };
-        const native = AudioContext.prototype.createOscillator;
-        AudioContext.prototype.createOscillator = function () {
-            const oscillator = native.call(this);
-            const start = oscillator.start;
-            oscillator.start = function (when) { window.dingStarts.push(when); return start.call(this, when); };
-            return oscillator;
+        const native = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function () {
+            const source = native.call(this);
+            const start = source.start;
+            source.start = function (when) { window.dingStarts.push({ when, duration: this.buffer?.duration }); return start.call(this, when); };
+            return source;
         };
     });
     await blocked.goto(base);
@@ -247,6 +252,7 @@ try {
     serverClock = Date.parse('2026-01-01T09:05:01Z');
     await blocked.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await blocked.waitForFunction(() => window.dingStarts.length === 1, null, { timeout: 5000 });
+    assert.ok(Math.abs((await blocked.evaluate(() => window.dingStarts[0].duration)) - 1.3667) < 0.01, 'gesture-recovered break plays full sample');
     await blocked.close();
     console.log('Browser: admin save/reopen/remove, API rejection, narrow messages, DST fold, centered fitted notice, and native one-shot break dings passed.');
 } finally {
