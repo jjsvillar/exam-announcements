@@ -1,0 +1,11 @@
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!src/
+!src/**
+!static/
+!static/**
+!svelte.config.js
+!tsconfig.json
+!vite.config.ts

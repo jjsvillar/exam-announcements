@@ -13,6 +13,26 @@ npm run dev
 npm run dev -- --open
 ```
 
+## Docker deployment
+
+From this project directory, build and start the production container:
+
+```sh
+docker compose up -d --build
+```
+
+- Exam view: `http://localhost:3000/`
+- Admin view: `http://localhost:3000/admin`
+
+The container defaults to the `Asia/Manila` timezone. To override it, set
+`EXAM_TIME_ZONE` in `.env` (for example, `EXAM_TIME_ZONE=America/New_York`)
+and recreate the container with `docker compose up -d --build`.
+
+The host `data/` and `uploads/` folders are bind-mounted and must be writable
+by the container; they persist exam state and uploaded media. The app has no
+admin authentication, so keep it on a trusted network and do not expose it to
+the internet.
+
 ## Local production deployment
 
 Use Node.js 22.12 or newer and pnpm. Run from this project directory so the
