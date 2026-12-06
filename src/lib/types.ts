@@ -1,6 +1,7 @@
 export interface ExamState {
     examStartTime: number | null; // Basis of the pre-exam countdown
     examEndTime: number | null; // Basis of the in-exam time remaining
+    breaks: { time: string; message: string }[];
     preExamInstructions: string;
     generalInstructions: string;
     clarifications: string;

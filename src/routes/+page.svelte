@@ -5,6 +5,7 @@
     import DOMPurify from "dompurify";
     import { Volume2, VolumeX } from "lucide-svelte";
     import type { ExamState } from "$lib/types";
+    import { activeBreak } from "$lib/breaks.js";
     import type { PageData } from './$types';
     let { data }: { data: PageData } = $props();
     import { createServerClock } from "$lib/server-clock.js";
@@ -18,6 +19,7 @@
     let examState: ExamState = $state({
         examStartTime: null,
         examEndTime: null,
+        breaks: [],
         preExamInstructions: "",
         generalInstructions: "",
         clarifications: "",
@@ -59,6 +61,11 @@
     );
     const showExam = $derived(
         now !== null && examState.examStartTime !== null && startTimeLeft === 0,
+    );
+    const visibleBreak = $derived(
+        showExam && now !== null &&
+        (examState.examEndTime === null || now < examState.examEndTime)
+            ? activeBreak(examState.breaks, now, hostTimeZone, examState.examStartTime) : null,
     );
     const needsSoundGesture = $derived((!data.hostDings && !dingEnabled) ||
         (!!examState.audioUrl && now !== null && examState.examStartTime !== null && !showExam && !musicReady));
@@ -586,11 +593,40 @@
                     </div>
                 </section>
             </main>
+            {#if visibleBreak}
+                <div class="break-notice" role="status" aria-live="polite">
+                    <strong>Break at {visibleBreak.time}</strong>
+                    <span>{visibleBreak.message}</span>
+                </div>
+            {/if}
         </div>
     {/if}
 </div>
 
 <style>
+    .break-notice {
+        position: fixed;
+        left: 50%;
+        bottom: 1.5rem;
+        transform: translateX(-50%);
+        z-index: 30;
+        box-sizing: border-box;
+        width: max-content;
+        max-width: min(90vw, 38rem);
+        max-height: calc(100dvh - 3rem);
+        overflow: auto;
+        overflow-wrap: anywhere;
+        padding: 0.8rem 1.2rem;
+        border-radius: 10px;
+        border: 1px solid #0b5742;
+        background: #fff;
+        color: #17352e;
+        box-shadow: 0 4px 18px rgba(0, 0, 0, 0.25);
+        text-align: center;
+        white-space: pre-wrap;
+        pointer-events: auto;
+    }
+    .break-notice strong, .break-notice span { display: block; }
     .page-container {
         position: relative;
         z-index: 10;
@@ -947,6 +983,9 @@
         border-bottom: 1px solid var(--border-color);
         padding-bottom: 0.5rem;
         color: var(--scl-gray);
+    }
+    :global(.content-view strong) {
+        color: #0b5742;
     }
     :global(.content-view p) {
         margin-bottom: 1rem;
