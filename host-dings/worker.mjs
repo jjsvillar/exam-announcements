@@ -1,4 +1,6 @@
 import { createMacAudio } from './audio.mjs';
+import { createServerClock } from '../src/lib/server-clock.js';
+import { breakOccurrence } from '../src/lib/breaks.js';
 
 const endpoint = 'http://127.0.0.1:3000/api/events';
 const fields = ['generalInstructions', 'clarifications', 'examEndTime'];
@@ -9,15 +11,23 @@ const delay = (ms, signal) => new Promise((resolve, reject) => {
     signal.addEventListener('abort', cancel, { once: true });
 });
 
-export function createHostDings({ fetchStream = fetch, audio = createMacAudio(), now = Date.now,
+export function createHostDings({ fetchStream = fetch, fetchTime = fetch, audio = createMacAudio(), now = () => performance.now(),
     sleep = delay, log = console.error, url = endpoint, tickMs = 250 } = {}) {
     const stopped = new AbortController();
     let connection;
     let timer;
+    let resyncTimer;
     let snapshot;
     let remaining = null;
     let queue = Promise.resolve();
     let task;
+    const clock = createServerClock(async () => {
+        const response = await fetchTime(new URL('/api/time', url), { signal: stopped.signal, redirect: 'error' });
+        if (!response.ok) throw new Error(`Host time unavailable (${response.status})`);
+        return response.json();
+    }, now);
+    const soundedBreaks = new Set();
+    let breakSeeded = false;
     const queueDings = (count) => {
         queue = queue.then(async () => {
             for (let i = 0; i < count && !stopped.signal.aborted; i++) {
@@ -30,8 +40,20 @@ export function createHostDings({ fetchStream = fetch, audio = createMacAudio(),
     };
     const measure = (state) => {
         if (!state || !Number.isFinite(state.examStartTime) || !Number.isFinite(state.examEndTime)) return null;
-        const time = now();
+        const time = clock.now();
+        if (time === null) return null;
         return time >= state.examStartTime ? state.examEndTime - time : null;
+    };
+    const checkBreak = (state) => {
+        const instant = clock.now();
+        const key = breakOccurrence(state?.breaks, instant, clock.timeZone, state?.examStartTime ?? null, state?.examEndTime ?? null);
+        if (!breakSeeded) {
+            if (key) soundedBreaks.add(key);
+            breakSeeded = true;
+        } else if (key && !soundedBreaks.has(key)) {
+            soundedBreaks.add(key);
+            queueDings(1);
+        }
     };
     const onSnapshot = (next) => {
         if (!next || typeof next !== 'object' || Array.isArray(next)) return;
@@ -41,11 +63,13 @@ export function createHostDings({ fetchStream = fetch, audio = createMacAudio(),
         // The first snapshot of every connection is a silent baseline, including its clock.
         snapshot = next;
         remaining = nextRemaining;
+        checkBreak(next);
     };
     const tick = () => {
         const next = measure(snapshot);
         if (remaining !== null && remaining > 0 && next !== null && next <= 0) queueDings(3);
         remaining = next;
+        if (snapshot) checkBreak(snapshot);
     };
     async function consume(signal) {
         const response = await fetchStream(url, { signal, redirect: 'error', headers: { Accept: 'text/event-stream' } });
@@ -90,17 +114,21 @@ export function createHostDings({ fetchStream = fetch, audio = createMacAudio(),
         while (!stopped.signal.aborted) {
             snapshot = undefined;
             remaining = null;
+            breakSeeded = false;
             connection = new AbortController();
             const abort = () => connection.abort();
             stopped.signal.addEventListener('abort', abort, { once: true });
             timer = setInterval(tick, tickMs);
             try {
+                await clock.sync();
+                resyncTimer = setInterval(() => { void clock.sync().catch(error => log('host time resync failed', error)); }, 30_000);
                 await consume(connection.signal);
                 backoff = 500;
             } catch (error) {
                 if (!stopped.signal.aborted) log('event stream disconnected', error);
             } finally {
                 clearInterval(timer);
+                clearInterval(resyncTimer);
                 stopped.signal.removeEventListener('abort', abort);
                 connection.abort();
                 snapshot = undefined;

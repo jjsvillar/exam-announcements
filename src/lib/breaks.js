@@ -49,3 +49,18 @@ export function activeBreak(schedule, now, timeZone, examStartTime = null) {
         return null;
     }
 }
+
+/** Key a local scheduled occurrence once, including a repeated DST hour.
+ * @param {unknown} schedule @param {number | null} now @param {string | null} timeZone
+ * @param {number | null} examStartTime @param {number | null} examEndTime
+ */
+export function breakOccurrence(schedule, now, timeZone, examStartTime, examEndTime) {
+    if (now === null || !timeZone || examStartTime === null || now < examStartTime ||
+        (examEndTime !== null && now >= examEndTime)) return null;
+    const entry = activeBreak(schedule, now, timeZone, examStartTime);
+    if (!entry) return null;
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(now).map(({ type, value }) => [type, value]));
+    return `${parts.year}-${parts.month}-${parts.day}T${entry.time}`;
+}
