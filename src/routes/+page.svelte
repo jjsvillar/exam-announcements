@@ -466,7 +466,7 @@
         onpause={() => musicReady = false}
     ></audio>
 
-    {#if !data.forceAudio}
+    {#if !data.forceAudio && now !== null && examState.examStartTime !== null && !showExam}
         <button class="mute-toggle" onclick={toggleMute} aria-label={isMuted ? 'Unmute countdown audio' : 'Mute countdown audio'}>
             {#if isMuted}
                 <VolumeX size={24} />
@@ -939,6 +939,7 @@
 
     .content-view {
         font-size: 2rem;
+        line-height: 1.7;
     }
 
     /* Markdown Styles essentially handled by global, but ensuring readability */
@@ -948,7 +949,6 @@
         color: var(--scl-gray);
     }
     :global(.content-view p) {
-        line-height: 1.6;
         margin-bottom: 1rem;
         color: var(--scl-gray);
     }

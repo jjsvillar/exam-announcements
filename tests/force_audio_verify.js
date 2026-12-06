@@ -163,6 +163,16 @@ try {
                 assert.equal(await page.getByRole('button', { name: 'Enable exam and update dings' }).count(), 1);
                 assert.equal(await page.getByRole('button', { name: 'Enable sound' }).count(), 0);
                 assert.equal(await page.evaluate(() => window.audioCalls.resume.length), 0, 'no automatic ding unlock');
+                await page.getByRole('button', { name: 'Unmute countdown audio' }).click();
+                await page.waitForFunction(() => {
+                    const audio = document.querySelector('audio');
+                    return audio && !audio.paused && !audio.muted;
+                });
+                await update({ examStartTime: Date.now() - 60000 });
+                await page.locator('.exam-view').waitFor();
+                assert.equal(await page.locator('.mute-toggle').count(), 0, 'countdown audio control is absent during the exam');
+                await page.waitForFunction(() => document.querySelector('audio')?.paused);
+                assert.equal(await page.getByRole('button', { name: 'Enable exam and update dings' }).count(), 1, 'ding control remains available');
             }
             assert.deepEqual(errors, []);
             await page.close();
