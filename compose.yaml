@@ -12,6 +12,8 @@ services:
       PORT: "3000"
       ORIGIN: http://localhost:3000
       BODY_SIZE_LIMIT: 50M
+      EXAM_FORCE_AUDIO: "1"
+      EXAM_HOST_DINGS: "${EXAM_HOST_DINGS:-0}"
     volumes:
       - ./data:/app/data
       - ./uploads:/app/uploads
