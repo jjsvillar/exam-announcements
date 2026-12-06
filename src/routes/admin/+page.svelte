@@ -1,10 +1,12 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import type { ExamState } from "$lib/types";
+    import { validBreaks, MAX_BREAK_MESSAGE_LENGTH } from "$lib/breaks.js";
 
     let examState: ExamState = $state({
         examStartTime: null,
         examEndTime: null,
+        breaks: [],
         preExamInstructions: "",
         generalInstructions: "",
         clarifications: "",
@@ -18,6 +20,9 @@
 
     let startDate = $state("");
     let endDate = $state("");
+    let breakRows: ExamState["breaks"] = $state([]);
+    let invalidStoredBreaks = $state(false);
+    let hostTimeZone = $state("Loading server timezone…");
 
     function toLocalDateTime(timestamp: number | null) {
         if (timestamp === null) return "";
@@ -30,11 +35,16 @@
     }
 
     onMount(() => {
+        fetch("/api/time", { cache: "no-store" }).then((response) => response.json())
+            .then((clock) => { hostTimeZone = clock.timeZone; })
+            .catch(() => { hostTimeZone = "Server timezone unavailable"; });
         // Keep the admin form synchronized with every pushed state update.
         const es = new EventSource("/api/events");
         es.onmessage = (event) => {
             const data = JSON.parse(event.data);
             examState = data;
+            invalidStoredBreaks = !validBreaks(data.breaks);
+            breakRows = invalidStoredBreaks ? [] : data.breaks.map((row: ExamState["breaks"][number]) => ({ ...row }));
 
             startDate = toLocalDateTime(examState.examStartTime);
             endDate = toLocalDateTime(examState.examEndTime);
@@ -74,6 +84,14 @@
     }
 
     async function save() {
+        if (invalidStoredBreaks) {
+            alert("Reset the invalid stored break schedule before saving.");
+            return false;
+        }
+        if (!validBreaks(breakRows)) {
+            alert(`Each break needs a unique HH:mm time and a message of at most ${MAX_BREAK_MESSAGE_LENGTH} characters.`);
+            return false;
+        }
         const startTime = startDate ? new Date(startDate).getTime() : null;
         const endTime = endDate ? new Date(endDate).getTime() : null;
 
@@ -84,6 +102,7 @@
 
         examState.examStartTime = startTime;
         examState.examEndTime = endTime;
+        examState.breaks = breakRows;
 
         try {
             const res = await fetch("/api/state", {
@@ -164,6 +183,31 @@
             <div class="help-text">
                 Basis of the time remaining during the exam.
             </div>
+        </div>
+
+        <div class="control-group breaks-group">
+            <h2>Breaks</h2>
+            <div class="help-text">Schedule times use the exam server clock ({hostTimeZone}). Each message appears for 10 seconds during the exam (maximum {MAX_BREAK_MESSAGE_LENGTH} characters).</div>
+            {#if invalidStoredBreaks}
+                <p role="alert">The stored break schedule is invalid. Reset it before saving; this will remove the invalid schedule.</p>
+                <button type="button" onclick={() => { invalidStoredBreaks = false; breakRows = []; }}>Reset invalid break schedule</button>
+            {:else}
+                {#each breakRows as row, index (row)}
+                    <div class="break-row">
+                        <div>
+                            <label for={`break-time-${index}`}>Break {index + 1} time (HH:mm)</label>
+                            <input id={`break-time-${index}`} type="time" required bind:value={row.time} />
+                        </div>
+                        <div>
+                            <label for={`break-message-${index}`}>Break {index + 1} message</label>
+                            <input id={`break-message-${index}`} type="text" required aria-describedby={`break-message-limit-${index}`} bind:value={row.message} />
+                            <div id={`break-message-limit-${index}`} class="help-text">Maximum {MAX_BREAK_MESSAGE_LENGTH} characters; {row.message.length} entered.</div>
+                        </div>
+                        <button type="button" aria-label={`Remove break ${index + 1}`} onclick={() => { breakRows = breakRows.filter((_, i) => i !== index); }}>Remove</button>
+                    </div>
+                {/each}
+                <button type="button" onclick={() => { breakRows = [...breakRows, { time: "", message: "" }]; }}>Add break</button>
+            {/if}
         </div>
 
         <div class="control-group">
@@ -304,6 +348,22 @@
 </div>
 
 <style>
+    .break-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.75rem;
+        margin: 1rem 0;
+    }
+    .break-row input[type="text"] { max-width: 28rem; }
+    .break-row input[type="time"] {
+        padding: 0.5rem;
+        background: #0d1117;
+        color: white;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        font-size: 1rem;
+    }
     .admin-container {
         padding: 2rem;
         max-width: 900px;
